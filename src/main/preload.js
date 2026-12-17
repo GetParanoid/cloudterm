@@ -140,6 +140,8 @@ contextBridge.exposeInMainWorld('api', {
         list: () => ipcRenderer.invoke('get-snippets'),
         save: (snippet) => ipcRenderer.invoke('save-snippet', snippet),
         remove: (snippetId) => ipcRenderer.invoke('delete-snippet', snippetId),
+        // The library changed outside this window: the assistant saved one.
+        onChanged: (callback) => subscribe('snippets-changed', callback),
     },
 
     /**
@@ -623,19 +625,59 @@ contextBridge.exposeInMainWorld('api', {
         // conversation can be picked up again from the history menu.
         park: (conversationId) => ipcRenderer.invoke('ai-conversation-park', conversationId),
         close: (conversationId) => ipcRenderer.invoke('ai-conversation-close', conversationId),
+        // The conversation as Markdown: as text for the clipboard, where
+        // `{ full: true }` adds the settings, every tool input and results
+        // untruncated; or saved to a file, where main asks where. `labels` is
+        // the document's words in the app's language, `agents` the runtimes'
+        // names, and `dialogTitle` the save dialog's title.
+        markdown: (conversationId, options) =>
+            ipcRenderer.invoke('ai-conversation-markdown', { conversationId, ...(options || {}) }),
+        exportMarkdown: (conversationId, options) =>
+            ipcRenderer.invoke('ai-conversation-export', { conversationId, ...(options || {}) }),
         // Which servers the panel is pointed at: the session in front, every
         // host, or a pinned set of sessions and saved hosts.
         setScope: (conversationId, target) =>
             ipcRenderer.invoke('ai-scope', { conversationId, ...(target || {}) }),
+        // Pin one conversation to an agent, model, effort and mode
+        // (`{ provider?, model?, effort?, approval? }`, an empty one handing
+        // that field back to the settings). Resolves `{ pinned }`, the pin as
+        // it now stands, or `{ error }` for a conversation that is gone.
+        setModel: (conversationId, patch) =>
+            ipcRenderer.invoke('ai-conversation-model', { conversationId, patch }),
+        // What new chats start on: `{ starred, last, effort, mode, pick }`.
+        // `starModel` pins one model for them (`{ provider, model }`), or
+        // lets go with null; `onStartModel` hears whenever any of it moves.
+        startModel: () => ipcRenderer.invoke('ai-start-model'),
+        starModel: (pin) => ipcRenderer.invoke('ai-start-model-star', pin),
+        onStartModel: (callback) => subscribe('ai-start-model', callback),
 
         // `images` is optional: `[{ name, mediaType, data }]` with the bytes
         // as base64. Main checks them and refuses the message if the agent in
-        // use cannot read pictures. `specs` is optional too: the ids of spec
-        // snippets to send along as instructions. Main reads their text from
-        // the library rather than taking it from here.
-        send: (conversationId, text, images, specs) =>
-            ipcRenderer.invoke('ai-send', { conversationId, text, images, specs }),
+        // use cannot read pictures. `mentions` is optional too: `{ kind, id }`
+        // for each host, snippet, proxy or key the message tagged with `@`.
+        // Main reads each record from the store rather than taking anything
+        // about it from here. `files` is optional as well: `[{ name,
+        // mediaType, text }]`, documents already read into words, which every
+        // agent can take.
+        send: (conversationId, text, images, mentions, files) =>
+            ipcRenderer.invoke('ai-send', { conversationId, text, images, mentions, files }),
+        // The `SKILL.md` skills in ~/.agents/skills, ~/.claude/skills and
+        // ~/.pi/agent/skills, as `{ id, name, description, hint }` for the `/`
+        // picker. A message invokes one as the mention `{ kind: 'skill', id }`.
+        skills: () => ipcRenderer.invoke('ai-skills-list'),
         interrupt: (conversationId) => ipcRenderer.invoke('ai-interrupt', conversationId),
+        // A new conversation holding this one up to the end of the turn that
+        // `turnId` (its message's stamp) began. Resolves `{ success,
+        // conversationId }` for the panel to open in a tab.
+        branch: (conversationId, turnId) =>
+            ipcRenderer.invoke('ai-conversation-branch', { conversationId, turnId }),
+        // The files one turn changed: each one's change as lines, for the
+        // card's review, and putting them back as they were before the turn.
+        // An undo answers `{ success, reverted, failed }`, one entry per file.
+        turnChanges: (conversationId, turnId) =>
+            ipcRenderer.invoke('ai-turn-changes', { conversationId, turnId }),
+        revertTurn: (conversationId, turnId) =>
+            ipcRenderer.invoke('ai-turn-revert', { conversationId, turnId }),
 
         // Every message, tool call and result for a conversation.
         onEvent: (callback) => subscribe('ai-event', callback),
@@ -655,6 +697,15 @@ contextBridge.exposeInMainWorld('api', {
         onAction: (callback) => subscribe('ai-action', callback),
         respondToAction: (requestId, result) =>
             ipcRenderer.invoke('ai-action-response', { requestId, ...result }),
+
+        // Live charts (watch_metric). `onMetric` hears `{ conversationId,
+        // watchId, points, stats, unmatched, lastError, ended }` a few times a
+        // second while one runs; `metricSnapshot` is the points so far, for a
+        // chart opened mid-watch (`{ found: false }` once it is gone);
+        // `stopMetric` is its stop button.
+        onMetric: (callback) => subscribe('ai-metric', callback),
+        metricSnapshot: (watchId) => ipcRenderer.invoke('ai-metric-snapshot', watchId),
+        stopMetric: (watchId) => ipcRenderer.invoke('ai-metric-stop', watchId),
 
         // Windows of the assistant's own. `detach` opens one holding these
         // conversations; a window asks `windowTabs` for what it holds and
@@ -682,6 +733,14 @@ contextBridge.exposeInMainWorld('api', {
         // got: 'settings' or 'snippets'. The main window listens on the other.
         navigateMain: (nav) => ipcRenderer.invoke('ai-navigate-main', nav),
         onNavigate: (callback) => subscribe('ai-navigate', callback),
+
+        // The chats this window has in front, so main can tell a turn ending
+        // or a question asked out of sight and say so through the OS; the
+        // words for those notifications, in the app's language; and the sound
+        // that goes with them, played by whichever window main picks.
+        setInView: (conversationIds) => ipcRenderer.invoke('ai-in-view-set', conversationIds),
+        setNotificationText: (text) => ipcRenderer.invoke('ai-notification-text', text),
+        onChime: (callback) => subscribe('ai-chime', callback),
     },
 
     // Which OS this is, for the handful of places the interface has to differ:

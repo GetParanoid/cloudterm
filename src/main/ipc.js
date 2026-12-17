@@ -31,6 +31,11 @@ const activity = require('./activity');
 const sessionLog = require('./session-log');
 const assistant = require('./ai');
 const aiWindows = require('./ai/windows');
+const attention = require('./ai/attention');
+const exporter = require('./ai/export');
+const pasted = require('./ai/pasted-secrets');
+const liveMetrics = require('./ai/live-metrics');
+const aiSkills = require('./ai/skills');
 const updates = require('./updates');
 const startup = require('./startup');
 const proxy = require('./proxy');
@@ -160,6 +165,27 @@ function readCertificateFile(privateKeyPath) {
     }
 }
 
+/**
+ * A conversation and its Markdown, for the two ways of taking it out of the
+ * app, or null when it is gone. Asked for through `history` first, which is
+ * what reads the stored conversations in if nothing has yet. The document's
+ * words and the runtimes' names come from the renderer; the settings are the
+ * ones the full cut reports.
+ */
+function exportConversation(payload, full) {
+    const conversationId = String(payload?.conversationId || '');
+    if (!conversationId || !assistant.history(conversationId).found) return null;
+    const conversation = assistant.get(conversationId);
+    if (!conversation) return null;
+    const markdown = exporter.toMarkdown(conversation, {
+        full,
+        labels: payload?.labels,
+        agents: payload?.agents,
+        settings: assistant.settings.get(),
+    });
+    return { conversation, markdown };
+}
+
 // requestId -> resolve, for host key prompts awaiting a user decision.
 const pendingHostKeyPrompts = new Map();
 // requestId -> resolve, for BMC certificate prompts awaiting one. Separate from
@@ -221,6 +247,15 @@ function register(getWindow) {
     };
     assistant.setNotifier(broadcast);
     aiWindows.setMainNotifier(notify);
+    // A desktop notification when a conversation nobody is looking at needs
+    // the person. It listens to the events themselves, so it hears them
+    // whether or not a window is drawing that chat. See ai/attention.js.
+    attention.start({
+        getWindow,
+        windowOf: (conversationId) => aiWindows.windowOf(conversationId),
+        settings: () => assistant.settings.get(),
+    });
+    assistant.watch(attention.observe);
     tunnels.setNotifier(notify);
     vnc.setNotifier(notify);
     rdp.setNotifier(notify);
@@ -1655,6 +1690,9 @@ function register(getWindow) {
                 changes,
             });
         }
+        // A model, effort or mode chosen here is the latest one chosen: new
+        // chats start on it, as they do after a pick on a composer's chip.
+        assistant.startModel.follow(before, next);
 
         // The settings page and the panel both show some of this, and they are
         // on screen at the same time. Whoever did not make the change hears
@@ -1668,16 +1706,81 @@ function register(getWindow) {
     handle('ai-conversation-history', (event, conversationId) => assistant.history(conversationId));
     handle('ai-conversation-park', (event, conversationId) => assistant.park(conversationId));
     handle('ai-conversation-close', (event, conversationId) => assistant.close(conversationId));
+    // A conversation as Markdown, built from its stored events: as text for
+    // the clipboard, or saved where the user says. See ai/export.js.
+    handle('ai-conversation-markdown', (event, payload) => exportConversation(payload, Boolean(payload?.full))?.markdown || '');
+    handle('ai-conversation-export', async (event, payload) => {
+        const found = exportConversation(payload, false);
+        if (!found) return { success: false, message: 'That conversation is gone' };
+        // The window that asked, so the dialog is over a detached window
+        // rather than the main one behind it.
+        const window = BrowserWindow.fromWebContents(event.sender) || getWindow();
+        const name = exporter.fileName(pasted.scrub(found.conversation.title, found.conversation.secrets));
+        const { canceled, filePath } = await dialog.showSaveDialog(window, {
+            title: String(payload?.dialogTitle || '').slice(0, 200) || undefined,
+            defaultPath: path.join(app.getPath('documents'), name),
+            filters: [{ name: 'Markdown', extensions: ['md'] }],
+        });
+        if (canceled || !filePath) return { success: false, canceled: true };
+        try {
+            fs.writeFileSync(filePath, found.markdown, 'utf8');
+            return { success: true, filePath };
+        } catch (error) {
+            return { success: false, message: error.message };
+        }
+    });
+    // The agent, model, effort and mode one conversation is pinned to, picked
+    // on the composer's chips. A pick is also what new chats start on, and a
+    // mode moved from the chip is logged as one moved on the settings page.
+    handle('ai-conversation-model', (event, payload) => {
+        const result = assistant.setConversationModel(
+            String(payload?.conversationId || ''),
+            payload?.patch || {},
+            { remember: true }
+        );
+        if (result?.mode) {
+            activity.record({
+                category: 'security',
+                action: 'assistant.configure',
+                outcome: 'info',
+                target: 'Assistant',
+                detail: `Approvals: ${result.mode.to}, for one conversation`,
+                changes: [{ field: 'approvals', from: result.mode.from, to: result.mode.to }],
+            });
+        }
+        return result;
+    });
+    // What new chats start on, and the star that pins one model for them.
+    handle('ai-start-model', () => assistant.startModelState());
+    handle('ai-start-model-star', (event, pin) => assistant.starModel(pin || null));
     handle('ai-scope', (event, payload) => assistant.setScope(payload?.conversationId, payload || {}));
     handle('ai-send', (event, payload) =>
-        assistant.send(payload?.conversationId, payload?.text, payload?.images, payload?.specs));
+        assistant.send(payload?.conversationId, payload?.text, payload?.images, payload?.mentions, payload?.files));
+    // The slash skills on this machine, for the composer's `/` picker. Names
+    // and descriptions only: a skill's text is read when a message invokes it.
+    handle('ai-skills-list', () => aiSkills.list());
     handle('ai-interrupt', (event, conversationId) => assistant.interrupt(conversationId));
+    // "New chat from here": a new conversation holding this one up to the
+    // end of a turn, which the panel opens in a tab. See ai/branch.js.
+    handle('ai-conversation-branch', (event, payload) =>
+        assistant.branch(String(payload?.conversationId || ''), payload?.turnId));
+    // What one turn did to files: the lines, for its card's review, and
+    // putting them back. See ai/checkpoints.js.
+    handle('ai-turn-changes', (event, payload) =>
+        assistant.turnChanges(String(payload?.conversationId || ''), payload?.turnId));
+    handle('ai-turn-revert', (event, payload) =>
+        assistant.revertTurn(String(payload?.conversationId || ''), payload?.turnId));
 
     // The two answers the window owes the main process: whether a tool call may
     // go ahead, and whether it managed to open or close the session it was
     // asked to.
     handle('ai-approval-response', (event, payload) => assistant.respondToApproval(payload || {}));
     handle('ai-action-response', (event, payload) => assistant.respondToAction(payload || {}));
+
+    // A live chart: the points so far, for a window opening it mid-watch, and
+    // its stop button. The samples themselves arrive on `ai-metric`.
+    handle('ai-metric-snapshot', (event, watchId) => liveMetrics.snapshot(watchId));
+    handle('ai-metric-stop', (event, watchId) => ({ stopped: liveMetrics.stop(String(watchId || ''), 'user') }));
 
     /* ---------------- Assistant: windows of its own ---------------- */
 
@@ -1704,6 +1807,11 @@ function register(getWindow) {
         window.webContents.send('ai-navigate', { nav: String(nav || '') });
         return { success: true };
     });
+
+    // What each window has in front, so a notification is not raised over a
+    // chat someone is reading; and the words for one, in the app's language.
+    handle('ai-in-view-set', (event, conversationIds) => attention.setInView(event.sender, conversationIds));
+    handle('ai-notification-text', (event, text) => attention.setText(text));
 
     /* ---------------- Startup ---------------- */
 
