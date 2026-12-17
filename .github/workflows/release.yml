@@ -1,10 +1,10 @@
-# Build every platform and attach the results to a GitHub Release.
+# Build the Windows installer and portable exe and attach them to a GitHub
+# Release.
 #
-# One machine cannot do this. The app carries the serialport native bindings,
-# which npm installs per platform and architecture and only ever fetches for
-# the host it runs on, so a macOS package built on Windows would have none. So
-# each entry below installs and builds on its own runner, and the release job
-# collects what they produce.
+# This fork ships Windows only. The macOS and Linux builds were removed; the
+# app carries the serialport native bindings, which npm fetches only for the
+# host it runs on, so bringing a platform back means adding its runner to the
+# matrix below, not just a flag.
 #
 # No agent CLI is shipped. All three providers drive the one already on the
 # user's machine, so nothing here has to fetch or match a 253MB binary.
@@ -44,8 +44,6 @@ jobs:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
-      # One platform failing should not deny you the other four.
-      fail-fast: false
       matrix:
         include:
           # Both Windows targets at once: an installer for people who want the
@@ -56,28 +54,6 @@ jobs:
           - name: windows-x64
             os: windows-latest
             args: --win --x64
-          # Both macOS builds run on Apple silicon. macos-13 was the last Intel
-          # runner and queues forever now that it is being retired, so the
-          # Intel dmg is cross-built. Packaging never executes the app, it only
-          # copies binaries, so the host architecture does not matter there.
-          #
-          # It matters to npm, though: the install has to be native or the
-          # renderer cannot build, because rollup loads a binary for the
-          # machine it is running on.
-          #
-          # `--mac` and not `--mac dmg`, so the zip in the mac target list gets
-          # built too. Squirrel updates a mac app from a zip and will not touch
-          # a dmg, so the dmg is what a person downloads and the zip is what the
-          # app downloads.
-          - name: macos-x64
-            os: macos-latest
-            args: --mac --x64
-          - name: macos-arm64
-            os: macos-latest
-            args: --mac --arm64
-          - name: linux-x64
-            os: ubuntu-latest
-            args: --linux AppImage --x64
 
     steps:
       - uses: actions/checkout@v4
@@ -116,8 +92,8 @@ jobs:
       # has a compiler to try it with.
       #
       # Windows never had it installed at all, npm having skipped it there,
-      # which is the only reason that build has ever worked. Removing it puts
-      # macOS and Linux in the same position rather than a worse one.
+      # which is the only reason that build has ever worked. Removed anyway in
+      # case a future npm stops skipping it.
       #
       # Last thing before packaging, deliberately. Anything that runs npm can
       # bring it back, so this wants to be after everything that might.
@@ -128,8 +104,8 @@ jobs:
       - name: Package
         run: npx electron-builder ${{ matrix.args }} --publish never
         env:
-          # There is no signing certificate on a CI runner. Without this,
-          # electron-builder hunts for one and fails the macOS build.
+          # There is no signing certificate on a CI runner, so do not go
+          # looking for one.
           CSC_IDENTITY_AUTO_DISCOVERY: false
 
       # The agent SDK carries the Claude CLI as an optional platform package,
@@ -159,11 +135,7 @@ jobs:
         shell: bash
         run: |
           set -e
-          case "${{ matrix.name }}" in
-            windows-*) manifest=latest.yml ;;
-            macos-*)   manifest=latest-mac.yml ;;
-            linux-*)   manifest=latest-linux.yml ;;
-          esac
+          manifest=latest.yml
 
           if [ ! -f "dist/$manifest" ]; then
             echo "dist/$manifest was not written. electron-builder produces it"
@@ -179,11 +151,8 @@ jobs:
           name: ${{ matrix.name }}
           path: |
             dist/*.exe
-            dist/*.dmg
-            dist/*.AppImage
-            dist/*.zip
             dist/*.blockmap
-            dist/latest*.yml
+            dist/latest.yml
           if-no-files-found: error
           retention-days: 7
 
@@ -196,11 +165,6 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/')
 
     steps:
-      # For scripts/merge-update-manifests.js, and nothing else. No npm install:
-      # the script has no dependencies precisely so this step can stay this
-      # cheap.
-      - uses: actions/checkout@v4
-
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -209,25 +173,12 @@ jobs:
         run: |
           set -e
 
-          # Every runner writes into its own directory, so flatten first. The
-          # names carry their platform and architecture, so nothing collides.
+          # The runner's upload lands in its own directory, so flatten it.
           find artifacts -type f \
-            \( -name '*.exe' -o -name '*.dmg' -o -name '*.AppImage' \
-               -o -name '*.zip' -o -name '*.blockmap' \) \
+            \( -name '*.exe' -o -name '*.blockmap' -o -name 'latest.yml' \) \
             -exec mv {} . \;
 
-          # One runner each, so these move like the binaries do.
-          find artifacts \( -name 'latest.yml' -o -name 'latest-linux.yml' \) -exec mv {} . \;
-
-          # macOS is the exception. Two runners each wrote a latest-mac.yml
-          # describing only its own architecture, and moving them both here
-          # would leave whichever landed second. Merged instead, because an
-          # Intel Mac reading an arm64-only manifest does not fail: it quietly
-          # downloads the arm64 build.
-          node scripts/merge-update-manifests.js latest-mac.yml \
-            $(find artifacts -name 'latest-mac.yml' | sort)
-
-          ls -lh *.exe *.dmg *.AppImage *.zip *.yml
+          ls -lh *.exe *.blockmap *.yml
 
       - name: Attach the builds to the release
         env:
@@ -240,7 +191,7 @@ jobs:
             --repo "${GITHUB_REPOSITORY}" \
             --title "${GITHUB_REF_NAME}" \
             --generate-notes \
-            *.exe *.dmg *.AppImage *.zip *.blockmap *.yml
+            *.exe *.blockmap *.yml
 
   winget:
     name: Open the winget pull request
