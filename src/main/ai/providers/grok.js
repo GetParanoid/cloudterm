@@ -7,6 +7,10 @@ const { app } = require('electron');
 
 const mcpHost = require('../mcp-host');
 const engine = require('./openai-compatible');
+const { IDLE_TIMEOUT, idleTimer, countCards } = require('./idle');
+// Pictures staged for the turn, as files the CLI is pointed at. Shared with
+// the Codex provider, whose headless run takes them the same way.
+const { stageImages } = require('./codex');
 
 /**
  * The Grok provider.
@@ -45,9 +49,6 @@ const SERVER_NAME = 'remote';
 const API_URL = 'https://api.x.ai/v1';
 
 const LABEL = 'xAI';
-
-/** How long one headless run may take before it is given up on. */
-const RUN_TIMEOUT = 15 * 60 * 1000;
 
 /**
  * Grok Build's own tools, which act on this machine rather than on a server.
@@ -257,9 +258,35 @@ function cachedModels({ source = grokHome() } = {}) {
                     .filter(level => EFFORTS.has(level))
                 : [],
             preferred: (info.id || id) === best,
+            images: readsImages(id, info),
         }));
 
     return rows.length > 0 ? rows : null;
+}
+
+/**
+ * Whether a model in the CLI's cache can look at a picture.
+ *
+ * The cache says so for some models, as a flag or a list of what the model
+ * takes in, and where it does that is the answer. Where it is silent, the
+ * name decides: xAI's Grok 4 family reads images and its coding models do
+ * not, and a model from anywhere else (a custom endpoint, a local server) is
+ * taken to read text only. Offering the picture button for a model that then
+ * cannot see the picture is worse than not offering it.
+ */
+function readsImages(id, info = {}) {
+    for (const key of ['supports_images', 'supports_image_input', 'supports_vision', 'vision']) {
+        if (typeof info[key] === 'boolean') return info[key];
+    }
+    for (const key of ['input_modalities', 'modalities']) {
+        if (Array.isArray(info[key])) return info[key].some(kind => /image/i.test(String(kind)));
+    }
+
+    const name = String(info.model || info.id || id || '').toLowerCase();
+    if (/vision/.test(name)) return true;
+    if (/code/.test(name)) return false;
+    const family = /^grok-(\d+)/.exec(name);
+    return Boolean(family && Number(family[1]) >= 4);
 }
 
 /**
@@ -377,12 +404,121 @@ function readOutput(payload) {
         || unwrapOutput(payload?.rawOutput ?? payload?.raw_output);
 }
 
-function createTranslator(onEvent) {
+/**
+ * Each model's context window, out of the CLI's own model cache.
+ *
+ * The cache is what the CLI itself reads before it draws its own picker, so
+ * it names the same models the menu offers, with the window each one runs
+ * in. Every known spelling of a model shares one entry, since the setting a
+ * turn runs under and the cache's own id are not always the same string.
+ */
+function contextWindows({ source = grokHome() } = {}) {
+    const cache = readJson(path.join(source, 'models_cache.json'));
+    const models = cache?.models;
+    const windows = new Map();
+    if (!models || typeof models !== 'object') return windows;
+    for (const [id, entry] of Object.entries(models)) {
+        const info = entry?.info || {};
+        const limit = Number(info.context_window)
+            || Number(info.contextWindows?.[0])
+            || Number(info.context_windows?.[0])
+            || 0;
+        if (!(limit > 0)) continue;
+        for (const alias of [id, info.id, info.model]) {
+            if (alias) windows.set(String(alias), limit);
+        }
+    }
+    return windows;
+}
+
+/**
+ * One model call as tokens for the composer's ring: what that call sent,
+ * cached or not, and what it got back.
+ *
+ * Headless `input_tokens` is the uncached portion, with the cache buckets
+ * beside it, and `total_tokens` is the same call with those included. A
+ * reading that already folds the cache into `input_tokens` adds up to
+ * `total_tokens` on its own, and adding the cache again would count it twice.
+ * Read leniently, as the rest of this stream is: a shape not listed here
+ * reads as nothing rather than as a crash.
+ */
+function usageTokens(usage) {
+    if (!usage || typeof usage !== 'object') return { used: 0, cached: 0 };
+    const input = Number(usage.input_tokens ?? usage.inputTokens ?? usage.prompt_tokens) || 0;
+    const output = Number(usage.output_tokens ?? usage.outputTokens ?? usage.completion_tokens) || 0;
+    const cached = Number(
+        usage.cache_read_input_tokens ?? usage.cachedReadTokens ?? usage.cacheReadInputTokens
+        ?? usage.cached_tokens ?? usage.cache_read
+    ) || 0;
+    const written = Number(
+        usage.cache_creation_input_tokens ?? usage.cacheCreationTokens
+        ?? usage.cache_creation_tokens ?? usage.cache_creation
+    ) || 0;
+    const total = Number(usage.total_tokens ?? usage.totalTokens) || 0;
+    const fields = input + output;
+    const withCache = fields + cached + written;
+    const inputHoldsCache = total > 0 && cached + written > 0 && fields >= total;
+    return { used: inputHoldsCache ? Math.max(fields, total) : Math.max(withCache, total), cached };
+}
+
+/**
+ * How many model calls the closing line says it added up: the main agent's
+ * rounds, or every call including subagents'. More than one means its
+ * `usage` is the bill for the turn rather than the size of the window. Zero
+ * means the line did not say.
+ */
+function roundsOf(payload) {
+    const named = Number(payload?.num_turns ?? payload?.numTurns) || 0;
+    const models = payload?.modelUsage || payload?.model_usage;
+    let calls = 0;
+    if (models && typeof models === 'object') {
+        for (const row of Object.values(models)) {
+            calls += Number(row?.modelCalls ?? row?.model_calls) || 0;
+        }
+    }
+    return Math.max(named, calls);
+}
+
+/**
+ * `model` is the model the turn runs on and `contextLimit(model)` its context
+ * window, for the composer's context ring. Without a window nothing is
+ * reported: a share of a guessed window would be worse than none.
+ */
+function createTranslator(onEvent, { model = '', contextLimit = () => 0 } = {}) {
     let text = '';
     let cost = 0;
     let usage = null;
     let sawError = false;
+    // The turn ceiling is a setting of this app rather than a fault of the
+    // CLI, and the session is intact. Reported the way Claude Code reports
+    // it, so the panel says what happened and that "continue" carries on.
+    let ceiling = false;
     const announced = new Set();
+    let lastContext = '';
+    let reportedContext = false;
+
+    /**
+     * How full the context is after the latest model call: that call's
+     * tokens over the model's window. Said each time it moves, once per call.
+     */
+    const reportContext = (reading) => {
+        const { used, cached } = usageTokens(reading);
+        if (used <= 0) return;
+        const limit = Number(contextLimit(model)) || 0;
+        if (limit <= 0) return;
+        const key = `${used}/${limit}/${cached}`;
+        if (key === lastContext) return;
+        lastContext = key;
+        reportedContext = true;
+        onEvent({
+            type: 'context',
+            used,
+            limit,
+            percent: Math.round((used / limit) * 100),
+            model,
+            ...(cached > 0 ? { cached } : {}),
+        });
+    };
 
     /**
      * Any text so far, as a finished block.
@@ -398,7 +534,7 @@ function createTranslator(onEvent) {
 
     return {
         get failed() {
-            return sawError;
+            return sawError || ceiling;
         },
         event(payload) {
             switch (payload?.type) {
@@ -462,6 +598,8 @@ function createTranslator(onEvent) {
                 case 'usage':
                     usage = payload.usage || payload;
                     cost += Number(payload.costUsd ?? payload.cost_usd ?? payload.cost ?? 0) || 0;
+                    // Per model call, so each one is how full the window is now.
+                    if (payload.usage) reportContext(payload.usage);
                     return;
 
                 // The last line of a run, and the only one that totals it. The
@@ -470,20 +608,31 @@ function createTranslator(onEvent) {
                 // turn's, and the cost is only ever stated here: none of the
                 // usage lines carries one, which is why the chip read zero.
                 case 'end':
-                    if (payload.usage) usage = payload.usage;
+                    if (payload.usage) {
+                        usage = payload.usage;
+                        // A sum of several calls is the bill, not the window;
+                        // one call's total is the window, cache and all.
+                        const rounds = roundsOf(payload);
+                        if (rounds <= 1 && (rounds === 1 || !reportedContext)) reportContext(payload.usage);
+                    }
                     cost += Number(payload.total_cost_usd ?? payload.totalCostUsd ?? 0) || 0;
                     return;
 
                 case 'error':
-                    sawError = true;
+                case 'max_turns_reached': {
                     flush();
+                    const said = firstString(payload, 'message', 'error', 'text') || '';
+                    if (payload.type === 'max_turns_reached' || /max[ _]turns/i.test(said)) {
+                        ceiling = true;
+                        return;
+                    }
+                    sawError = true;
                     onEvent({
                         type: 'error',
-                        message: describeFailure(
-                            firstString(payload, 'message', 'error', 'text') || 'Grok Build reported an error'
-                        ),
+                        message: describeFailure(said || 'Grok Build reported an error'),
                     });
                     return;
+                }
 
                 // A plan and the slash commands the session offers are about
                 // the agent's own interface rather than about this
@@ -493,16 +642,20 @@ function createTranslator(onEvent) {
         },
         finish(subtype = 'success') {
             flush();
+            let outcome = subtype;
+            if (sawError) outcome = 'error';
+            if (ceiling) outcome = 'error_max_turns';
             onEvent({
                 type: 'result',
-                subtype: sawError ? 'error' : subtype,
-                isError: sawError || subtype !== 'success',
+                subtype: outcome,
+                isError: outcome !== 'success',
                 costUsd: cost,
                 usage,
             });
             cost = 0;
             usage = null;
             sawError = false;
+            ceiling = false;
         },
     };
 }
@@ -554,24 +707,33 @@ function runArguments({ current, sessionId, resume, directory, prompt }) {
  * it in `~/.grok/sessions`, so this survives the app being closed in a way the
  * in-process providers cannot.
  */
-function runTurn({ binary, args, directory, env, translator, onStart = () => {} }) {
+function runTurn({
+    binary, args, directory, env, translator, onStart = () => {},
+    waiting = () => false, idleTimeout = IDLE_TIMEOUT,
+}) {
     return new Promise((resolve) => {
         let child;
         let stderr = '';
         let buffer = '';
         let settled = false;
 
+        // Measured from the CLI's last word rather than from the start, and
+        // held while a card waits on the user. See `idle.js`.
+        const quiet = idleTimer({
+            timeout: idleTimeout,
+            waiting,
+            expire: () => {
+                stopProcess(child);
+                finish({ ok: false, message: 'Grok Build went quiet for half an hour, so the turn was ended.' });
+            },
+        });
+
         const finish = (outcome) => {
             if (settled) return;
             settled = true;
-            clearTimeout(timer);
+            quiet.stop();
             resolve(outcome);
         };
-
-        const timer = setTimeout(() => {
-            try { child?.kill(); } catch { /* already gone */ }
-            finish({ ok: false, message: 'Grok Build did not finish that turn in time.' });
-        }, RUN_TIMEOUT);
 
         try {
             child = spawn(binary, args, {
@@ -588,6 +750,7 @@ function runTurn({ binary, args, directory, env, translator, onStart = () => {} 
         onStart(child);
 
         child.stdout.on('data', (chunk) => {
+            quiet.rewind();
             buffer += chunk.toString('utf8');
             let index = buffer.indexOf('\n');
             while (index >= 0) {
@@ -609,6 +772,7 @@ function runTurn({ binary, args, directory, env, translator, onStart = () => {} 
         // not start, which is the one thing worth repeating when a run fails
         // without ever having said anything on the wire.
         child.stderr.on('data', (chunk) => {
+            quiet.rewind();
             stderr = `${stderr}${chunk.toString('utf8')}`.slice(-4000);
         });
 
@@ -648,6 +812,40 @@ function stopProcess(child, { platform = process.platform, spawnSyncFn = null } 
     try { child.kill(); } catch { /* already gone */ }
 }
 
+/**
+ * The prompt with staged pictures named in it.
+ *
+ * A headless run takes text, not image blocks, so pictures ride as files the
+ * run is pointed at: written out for the turn by `stageImages` (see codex),
+ * named here, removed when the turn ends. The agent opens them with its own
+ * file tools, the same way it opens anything else the prompt points at.
+ */
+function promptWithImages(text, paths = []) {
+    const body = String(text || '').trim();
+    if (!paths.length) return body;
+    return [
+        body || 'See the attached images.',
+        '',
+        'Attached images (open each file to view it):',
+        ...paths.map(file => `- ${file}`),
+    ].join('\n');
+}
+
+/**
+ * The prompt when pictures came with it and cannot be shown.
+ *
+ * Said to the model rather than dropped, so it tells the user it did not see
+ * them instead of answering a question about a screenshot as though it had.
+ */
+function promptWithUnseenImages(text, count, reason) {
+    const body = String(text || '').trim();
+    const pictures = count === 1 ? 'an image' : `${count} images`;
+    return [
+        body,
+        `(The user attached ${pictures}, which could not be shown to you: ${reason}. Tell them so.)`,
+    ].filter(Boolean).join('\n\n');
+}
+
 /** The API path, for a machine with a key and no CLI. */
 async function apiSession(options) {
     options.onEvent({
@@ -657,7 +855,7 @@ async function apiSession(options) {
         apiKeySource: 'CloudBlast',
     });
 
-    return engine.start({
+    const session = await engine.start({
         ...options,
         label: LABEL,
         prefix: 'grok',
@@ -667,6 +865,18 @@ async function apiSession(options) {
         // been read for the model list.
         model: current => current.model || 'grok-build-0.1',
     });
+
+    // The API path takes text only, and pictures are offered for Grok because
+    // the CLI reads them. A machine on this fallback says so to the model
+    // rather than losing them without a word.
+    return {
+        ...session,
+        send(text, images = []) {
+            session.send(images.length
+                ? promptWithUnseenImages(text, images.length, 'this connection to Grok takes text only')
+                : text);
+        },
+    };
 }
 
 async function start(options) {
@@ -690,7 +900,14 @@ async function start(options) {
     // Keep the workspace stable across restarts, and separate for each chat.
     const sessionId = resumeSessionId || crypto.randomUUID();
     const directory = workspace(sessionId);
-    const { tokenUrl, release } = await mcpHost.acquire({ toolContext, requestApproval, onEvent });
+    // Counted so the idle limit can tell a person who has not answered yet
+    // from a CLI that has stopped.
+    const cards = countCards({ requestApproval, toolContext });
+    const { tokenUrl, release } = await mcpHost.acquire({
+        toolContext: cards.toolContext,
+        requestApproval: cards.requestApproval,
+        onEvent,
+    });
 
     try {
         writeMcpConfig(directory, tokenUrl);
@@ -733,12 +950,46 @@ async function start(options) {
         if (stopped) stopProcess(child);
     };
 
-    async function turn(text) {
+    /**
+     * One turn: the pictures put where the CLI can open them, the run, and
+     * the pictures taken away again.
+     *
+     * Pictures ride as files the run is pointed at: staged for the turn, named
+     * in the prompt, removed once it is over, retry included. Staged inside the
+     * run's own directory rather than the system's temp folder, so a sandbox
+     * the user set up for Grok Build that keeps reads to the working directory
+     * still lets it open them. With the local tools switched off the CLI has
+     * no way to open a file, so nothing is written and the model is told
+     * instead. The composer does not offer pictures then, so this is for a
+     * message already on its way when the switch moved.
+     */
+    async function turn(text, images = []) {
         const current = getSettings();
-        const env = environment(current);
-        const translator = createTranslator(onEvent);
-        const prompt = preamble ? `${preamble}\n\n---\n\n${text}` : text;
+        const viewable = current.allowLocalTools !== false;
+        const staged = await stageImages(viewable ? images : [], directory);
+        const message = images.length && !viewable
+            ? promptWithUnseenImages(text, images.length, 'local tools are switched off in CloudTerm, so files cannot be opened')
+            : promptWithImages(text, staged.paths);
+        const prompt = preamble ? `${preamble}\n\n---\n\n${message}` : message;
         preamble = '';
+
+        try {
+            await run(prompt, current);
+        } finally {
+            await staged.cleanup();
+        }
+    }
+
+    async function run(prompt, current) {
+        const env = environment(current);
+        // For the composer's context ring: the model's window, out of the
+        // CLI's own cache, read per turn so one the CLI rewrote since (a new
+        // sign-in, a new model) counts from the next message.
+        const windows = contextWindows();
+        const translator = createTranslator(onEvent, {
+            model: current.model || configuredModel(grokHome()),
+            contextLimit: name => windows.get(String(name)) || 0,
+        });
         stopped = false;
 
         let outcome = await runTurn({
@@ -748,6 +999,7 @@ async function start(options) {
             env,
             translator,
             onStart: hold,
+            waiting: cards.waiting,
         });
 
         // A stored id that this machine no longer has a session for. The
@@ -764,6 +1016,7 @@ async function start(options) {
                 env,
                 translator,
                 onStart: hold,
+                waiting: cards.waiting,
             });
         }
 
@@ -789,8 +1042,8 @@ async function start(options) {
     }
 
     return {
-        send(text) {
-            running = running.then(() => turn(text)).catch((error) => {
+        send(text, images = []) {
+            running = running.then(() => turn(text, images)).catch((error) => {
                 if (!closed) onEvent({ type: 'error', message: describeFailure(error.message) });
             });
         },
@@ -843,8 +1096,8 @@ async function listModels({ settings: current = {} } = {}) {
 
     // No dial on this path. The request would carry a reasoning field the model
     // may not take, and a dial that turns a working conversation into a 400 is
-    // worse than no dial.
-    return rows.map(row => ({ ...row, effort: [] }));
+    // worse than no dial. No pictures either: this loop sends text only.
+    return rows.map(row => ({ ...row, effort: [], images: false }));
 }
 
 /** A failure, in words that say what to do about it. */
@@ -893,6 +1146,7 @@ module.exports = {
     signedIn,
     cachedModels,
     configuredModel,
+    contextWindows,
     grokRoots,
     createTranslator,
     runArguments,
@@ -900,8 +1154,16 @@ module.exports = {
     stripServer,
     effortFor,
     describeFailure,
+    promptWithImages,
+    promptWithUnseenImages,
+    readsImages,
     LOCAL_TOOLS,
     SERVER_NAME,
     API_URL,
+    // Pictures go in as files named on the turn's prompt: see `promptWithImages`.
+    supportsImages: true,
+    // Which the CLI opens with its own Read tool, so they need the local
+    // tools switched on. See `image-gate.js`.
+    imagesNeedLocalTools: true,
     _test: { runTurn, stopProcess, workspace },
 };
